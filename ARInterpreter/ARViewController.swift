@@ -6,6 +6,7 @@
 import Foundation
 import ARKit
 
+@MainActor
 final class ARViewController: UIViewController {
 
     private let sceneView = ARSCNView(frame: .zero)
@@ -14,8 +15,7 @@ final class ARViewController: UIViewController {
     private let captureCoordinator = TextCaptureCoordinator()
     private lazy var overlayRenderer = ARTextOverlayRenderer(sceneView: sceneView)
 
-    private let processingQueue = DispatchQueue(label: "capturing.arinterpreter.ocr", qos: .userInitiated)
-    private var isProcessingFrame = false
+    private var recognitionTask: Task<Void, Never>?
     private var lastRecognitionDate = Date.distantPast
     private let recognitionInterval: TimeInterval = 0.4
 
@@ -46,6 +46,8 @@ final class ARViewController: UIViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        recognitionTask?.cancel()
+        recognitionTask = nil
         sceneView.session.pause()
     }
 
@@ -85,7 +87,6 @@ final class ARViewController: UIViewController {
     }
 
     private func overlayPlaceMetadata(for boundingBox: CGRect, frame: ARFrame, session: ARSession) -> OverlayPlaceMetadata {
-        
         func fallbackPlacement(for frame: ARFrame) -> OverlayPlaceMetadata {
             var translation = matrix_identity_float4x4
             translation.columns.3.z = -0.7 // Empirically taken value
@@ -190,26 +191,31 @@ extension ARViewController: ARSessionDelegate {
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
         let now = Date()
         guard now.timeIntervalSince(lastRecognitionDate) >= recognitionInterval else { return }
-        guard !isProcessingFrame else { return }
+        guard recognitionTask == nil else { return }
 
-        isProcessingFrame = true
         lastRecognitionDate = now
 
         let pixelBuffer = frame.capturedImage
 
-        processingQueue.async { [weak self] in
-            guard let self else { return }
-
-            defer { self.isProcessingFrame = false }
-
-            if let items = try? self.recognitionService.recognizeText(in: pixelBuffer) {
-
-                DispatchQueue.main.async {
-                    self.handleRecognizedItems(items, frame: frame)
+        let task = Task { [weak self] in
+            defer {
+                Task { @MainActor [weak self] in
+                    self?.recognitionTask = nil
                 }
             }
 
+            guard let self else { return }
+
+            do {
+                let items = try await recognitionService.recognizeText(in: pixelBuffer)
+                try Task.checkCancellation()
+                handleRecognizedItems(items, frame: frame)
+            } catch {
+                // log(error)
+            }
         }
+
+        recognitionTask = task
     }
 
 }

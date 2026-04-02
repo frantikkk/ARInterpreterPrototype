@@ -15,6 +15,12 @@ struct DetectedTextItem {
 
 final class TextRecognitionService {
 
+    private struct RecognitionInput: @unchecked Sendable {
+        let pixelBuffer: CVPixelBuffer
+        let request: VNRecognizeTextRequest
+    }
+
+    private let queue = DispatchQueue(label: "arinterpreter.ocr")
     private let request: VNRecognizeTextRequest
 
     init() {
@@ -24,26 +30,44 @@ final class TextRecognitionService {
         request.automaticallyDetectsLanguage = true
     }
 
-    func recognizeText(in pixelBuffer: CVPixelBuffer) throws -> [DetectedTextItem] {
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: UIDevice.current.cgImageOrientationForCamera)
-        try handler.perform([request])
+    func recognizeText(in pixelBuffer: CVPixelBuffer) async throws -> [DetectedTextItem] {
+        let orientation = await MainActor.run {
+            UIDevice.current.cgImageOrientationForCamera
+        }
+        let input = RecognitionInput(pixelBuffer: pixelBuffer, request: request)
 
-        guard let observations = request.results else { return [] }
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                do {
+                    let handler = VNImageRequestHandler(cvPixelBuffer: input.pixelBuffer, orientation: orientation)
+                    try handler.perform([input.request])
 
-        return observations.compactMap { observation in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
+                    guard let observations = input.request.results else {
+                        continuation.resume(returning: [])
+                        return
+                    }
 
-            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard text.count >= 2 else { return nil }
-            guard candidate.confidence >= 0.25 else { return nil }
+                    let items: [DetectedTextItem] = observations.compactMap { (observation: VNRecognizedTextObservation) -> DetectedTextItem? in
+                        guard let candidate = observation.topCandidates(1).first else { return nil }
 
-            let language = LanguageDetector.detectLanguage(for: text)
-            return DetectedTextItem(
-                recognizedText: text,
-                boundingBox: observation.boundingBox,
-                confidence: candidate.confidence,
-                detectedLanguage: language
-            )
+                        let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard text.count >= 2 else { return nil }
+                        guard candidate.confidence >= 0.25 else { return nil }
+
+                        let language = LanguageDetector.detectLanguage(for: text)
+                        return DetectedTextItem(
+                            recognizedText: text,
+                            boundingBox: observation.boundingBox,
+                            confidence: candidate.confidence,
+                            detectedLanguage: language
+                        )
+                    }
+
+                    continuation.resume(returning: items)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
         }
     }
 }

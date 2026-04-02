@@ -1,0 +1,9 @@
+*xcuserdatad
+*xcshareddata
+DerivedData
+/derivedData/
+/build/
+*xcuserstate
+*xcbkptlist
+
+
